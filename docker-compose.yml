@@ -1,0 +1,142 @@
+# Порядок старта: postgres -> api (накатывает миграции) -> consumer, outbox-relay (им нужен ещё rabbitmq).
+# api к RabbitMQ не ходит и от него не зависит: при лежащем брокере платежи копятся в outbox.
+# Значения для разработки заданы прямо здесь, переопределяются в .env (см. .env.example).
+# Всё опубликовано только на 127.0.0.1: docker публикует порты в обход ufw, а пароли демонстрационные.
+
+# Образ один на все процессы и собирается в сервисе api. Если build указать каждому,
+# параллельные сборки мешают друг другу записать один и тот же тег.
+x-image: &image
+  image: ${COMPOSE_PROJECT_NAME}-app
+  pull_policy: never
+
+x-app: &app
+  <<: *image
+  # остальные настройки приложения (GATEWAY_*, OUTBOX_* и т.д.) берутся из .env как есть
+  env_file:
+    - path: .env
+      required: false
+  environment: &app-env
+    ENV: ${ENV:-development}
+    DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-password}@postgres:5432/${POSTGRES_DB:-payments}
+    RABBITMQ_URL: amqp://${RABBITMQ_USER:-guest}:${RABBITMQ_PASSWORD:-guest}@rabbitmq:5672/
+    API_KEY: ${API_KEY:-local-dev-api-key}
+    DOCS_PREAUTHORIZE_API_KEY: ${DOCS_PREAUTHORIZE_API_KEY:-true}
+    # webhook-sink живёт во внутренней сети Docker
+    WEBHOOK_ALLOW_INTERNAL_ADDRESSES: ${WEBHOOK_ALLOW_INTERNAL_ADDRESSES:-true}
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password}
+      POSTGRES_DB: ${POSTGRES_DB:-payments}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      # 5433: на 5432 обычно уже есть локальный postgres
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
+    healthcheck:
+      # -h: по TCP, иначе ready может ответить временный сервер initdb
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:4.1-management-alpine
+    # каталог данных назван по имени узла (rabbit@hostname): со случайным hostname
+    # пересозданный контейнер не нашёл бы свои очереди в volume
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-guest}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-guest}
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    ports:
+      - "127.0.0.1:${RABBITMQ_PORT:-5672}:5672"
+      - "127.0.0.1:${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
+    healthcheck:
+      # не от root: проверка раньше старта сервера создала бы .erlang.cookie, который он не прочитает
+      test: ["CMD", "su-exec", "rabbitmq", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  api:
+    <<: *app
+    build: .
+    pull_policy: build
+    environment:
+      <<: *app-env
+      RUN_MIGRATIONS: "true"
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import os, urllib.request
+          req = urllib.request.Request("http://127.0.0.1:8000/health", headers={"X-API-Key": os.environ["API_KEY"]})
+          urllib.request.urlopen(req, timeout=3)
+      interval: 5s
+      timeout: 5s
+      start_period: 20s
+      retries: 10
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  consumer:
+    <<: *app
+    command: ["faststream", "run", "app.consumer.main:app"]
+    healthcheck:
+      # отметка ставится, пока жив цикл событий и отвечает соединение с брокером
+      test: ["CMD", "python", "-m", "app.core.heartbeat", "30"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    # больше GRACEFUL_TIMEOUT_SECONDS (30), иначе Docker оборвёт обработчики раньше
+    stop_grace_period: 40s
+    depends_on:
+      api:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  outbox-relay:
+    <<: *app
+    command: ["python", "-m", "app.outbox.relay"]
+    healthcheck:
+      # отметка раз в проход; проход с недоступным брокером может занять почти весь OUTBOX_LEASE_SECONDS
+      test: ["CMD", "python", "-m", "app.core.heartbeat", "90"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    stop_grace_period: 30s
+    depends_on:
+      api:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  # docker compose --profile demo up
+  webhook-sink:
+    <<: *image
+    command: ["uvicorn", "app.tools.webhook_sink:app", "--host", "0.0.0.0", "--port", "9000"]
+    profiles: [demo]
+    ports:
+      - "127.0.0.1:${WEBHOOK_SINK_PORT:-9000}:9000"
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  rabbitmq_data:

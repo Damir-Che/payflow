@@ -1,0 +1,12 @@
+fastapi==0.141.1
+uvicorn[standard]==0.53.0
+sqlalchemy[asyncio]==2.0.54
+asyncpg==0.31.0
+alembic==1.20.0
+pydantic==2.13.5
+pydantic-settings==2.15.0
+structlog==26.1.0
+faststream[rabbit,cli]==0.7.5
+aio-pika==10.2.7
+httpx==0.28.1
+scalar-fastapi==1.15.0

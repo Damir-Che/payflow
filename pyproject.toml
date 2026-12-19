@@ -1,0 +1,51 @@
+[project]
+name = "payflow"
+version = "1.0.0"
+description = "Асинхронный процессинг платежей: API, outbox, RabbitMQ, consumer с webhook-уведомлениями"
+requires-python = ">=3.12"
+# зависимости - в requirements.txt / requirements-dev.txt
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "B", "C4", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]  # кириллица в строках
+
+[tool.ruff.lint.per-file-ignores]
+"alembic/versions/*" = ["E501"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+# Один цикл событий на весь прогон: пул asyncpg привязан к циклу, в котором создан.
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]
+# Тестам integration нужен живой RabbitMQ, поэтому по умолчанию их нет. Запуск: pytest -m integration
+addopts = ["--strict-markers", "-m", "not integration"]
+markers = ["integration: нужен настоящий RabbitMQ (RABBITMQ_URL)"]
+filterwarnings = [
+    "ignore::DeprecationWarning:asyncpg.*",
+    "ignore::DeprecationWarning:pytest_asyncio.*",
+]
+
+[tool.mypy]
+files = ["app"]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+
+[tool.coverage.run]
+source = ["app"]
+branch = true
+# SQLAlchemy async выполняет запросы в greenlet. Без этого трассировка теряется после первого же await к базе.
+concurrency = ["greenlet", "thread"]
+# Интеграционные тесты запускают consumer и relay отдельными процессами и гасят их по SIGTERM.
+patch = ["subprocess"]
+sigterm = true
+parallel = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
